@@ -211,6 +211,7 @@ export async function transcribeLocal(
   // Parakeet loses speech in a piece that is mostly dead silence (it normalises
   // over the whole piece), so each piece is trimmed to its speech first.
   const quiet = input.noSpeech ? await input.noSpeech() : [];
+  const rawPlan = new Map(plan.map((p) => [p.index, p]));
   const withSpeech = plan.filter((p) => !noSpeech.has(p.index)).map((p) => trimPieceToSpeech(p, quiet));
 
   const job: Job = {
@@ -247,7 +248,7 @@ export async function transcribeLocal(
   for (const p of withSpeech) {
     const a = answers.get(p.index);
     if (!a) {
-      gaps.push(pieceGap(p, "the local model could not transcribe this part"));
+      gaps.push(pieceGap(rawPlan.get(p.index) ?? p, "the local model could not transcribe this part"));
       continue;
     }
     succeeded++;

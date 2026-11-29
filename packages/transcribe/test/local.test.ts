@@ -1,9 +1,10 @@
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { describe, expect, it } from "vitest";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 import { resolveThreads, transcribe } from "../src/index.js";
-import { recognizerConfig } from "../src/local.js";
+import { recognizerConfig, transcribeLocal } from "../src/local.js";
 import { audioInput, tempDir } from "./helpers.js";
-import { transcribeLocal } from "../src/local.js";
 
 describe("resolveThreads", () => {
   it("defaults to max(1, min(4, floor(available / 2)))", () => {
@@ -58,5 +59,81 @@ describe("threads validation before starting", () => {
     await expect(transcribeLocal(await audioInput(1), "english-fast", tempDir(), undefined, tooMany)).rejects.toThrow(
       /threads must be an integer from 1 to/,
     );
+  });
+});
+
+describe("transcribeLocal gaps across trimmed and overlap pieces", () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  function setupFakeLocal(failOnCall?: number): { modelDir: string; enginePath: string } {
+    const root = tempDir("clipy-local-gap-");
+    dirs.push(root);
+    const modelDir = join(root, "models");
+    const englishFast = join(modelDir, "english-fast");
+    mkdirSync(englishFast, { recursive: true });
+    writeFileSync(join(englishFast, "model.int8.onnx"), "fake-model");
+    writeFileSync(join(englishFast, "tokens.txt"), "ok 0\n");
+    writeFileSync(join(englishFast, ".installed.json"), JSON.stringify({ version: "parakeet-tdt-ctc-110m-en-int8-1" }));
+
+    const enginePath = join(root, "fake-sherpa.cjs");
+    writeFileSync(
+      enginePath,
+      [
+        "let calls = 0;",
+        "exports.OfflineRecognizer = {",
+        "  async createAsync() {",
+        "    return {",
+        "      createStream() {",
+        "        return { acceptWaveform() {} };",
+        "      },",
+        "      async decodeAsync() {",
+        "        calls++;",
+        ...(failOnCall !== undefined ? [`        if (calls === ${failOnCall}) throw new Error("decode failed");`] : []),
+        '        return { text: "ok", tokens: [" ok"], timestamps: [0.2], lang: "en" };',
+        "      },",
+        "    };",
+        "  },",
+        "};",
+        "",
+      ].join("\n"),
+    );
+    return { modelDir, enginePath };
+  }
+
+  it("skips a silent-core piece even when speech sits in its overlap, instead of dropping the gap or inverting it", async () => {
+    const { modelDir, enginePath } = setupFakeLocal();
+    const base = await audioInput(360, [{ startSec: 129, endSec: 270 }]);
+    dirs.push(join(base.wavPath, ".."));
+    const input = { ...base, noSpeech: async () => [{ startSec: 129, endSec: 270 }] };
+
+    const r = await transcribeLocal(input, "english-fast", modelDir, enginePath);
+    expect(r.gaps).toEqual([{ startMs: 130_000, endMs: 199_500, reason: "no speech detected" }]);
+  });
+
+  it("never emits an inverted gap when a piece following overlap speech fails", async () => {
+    const { modelDir, enginePath } = setupFakeLocal(2);
+    const base = await audioInput(360, [{ startSec: 129, endSec: 270 }]);
+    dirs.push(join(base.wavPath, ".."));
+    const input = { ...base, noSpeech: async () => [{ startSec: 129, endSec: 270 }] };
+
+    const r = await transcribeLocal(input, "english-fast", modelDir, enginePath);
+    for (const g of r.gaps) expect(g.endMs).toBeGreaterThanOrEqual(g.startMs);
+    expect(r.gaps).toEqual([
+      { startMs: 130_000, endMs: 199_500, reason: "no speech detected" },
+      { startMs: 199_500, endMs: 360_000, reason: "the local model could not transcribe this part" },
+    ]);
+  });
+
+  it("reports the full owned core as a gap when a trimmed piece fails", async () => {
+    const { modelDir, enginePath } = setupFakeLocal(2);
+    const base = await audioInput(300, []);
+    dirs.push(join(base.wavPath, ".."));
+    const input = { ...base, noSpeech: async () => [{ startSec: 120, endSec: 240 }] };
+
+    const r = await transcribeLocal(input, "english-fast", modelDir, enginePath);
+    expect(r.gaps).toEqual([{ startMs: 130_000, endMs: 300_000, reason: "the local model could not transcribe this part" }]);
   });
 });

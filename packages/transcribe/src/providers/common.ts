@@ -77,6 +77,13 @@ export const MIN_SPEECH_SEC = 0.3;
 
 export const NO_SPEECH_GAP_REASON = "no speech detected";
 
+/** The timeline interval `[start, end)` a piece owns. */
+function pieceCore(p: ChunkPlan): { start: number; end: number } {
+  const start = Math.max(p.keepStartSec, p.extractStartSec);
+  const end = Math.max(start, Math.min(p.keepEndSec, p.extractStartSec + p.extractDurSec));
+  return { start, end };
+}
+
 /**
  * Of a multi-piece plan, the pieces with no speech, which are not sent.
  *
@@ -96,14 +103,18 @@ export async function piecesWithoutSpeech(input: AudioInput, plan: ChunkPlan[], 
   if (!spans) return new Set();
   const quiet = spans;
   return new Set(
-    plan.filter((p) => speechSecIn(quiet, p.extractStartSec, p.extractStartSec + p.extractDurSec) < MIN_SPEECH_SEC).map((p) => p.index),
+    plan
+      .filter((p) => {
+        const { start, end } = pieceCore(p);
+        return speechSecIn(quiet, start, end) < MIN_SPEECH_SEC;
+      })
+      .map((p) => p.index),
   );
 }
 
 /** The part of the timeline a piece owns, as a gap. */
 export function pieceGap(p: ChunkPlan, reason: string): TranscriptGap {
-  const start = Math.max(p.keepStartSec, p.extractStartSec);
-  const end = Math.min(p.keepEndSec, p.extractStartSec + p.extractDurSec);
+  const { start, end } = pieceCore(p);
   return { startMs: Math.round(start * 1000), endMs: Math.round(end * 1000), reason };
 }
 

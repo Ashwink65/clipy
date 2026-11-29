@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { extractAudio, ffmpegInput, readWavInfo, silenceThresholds } from "../src/audio.js";
 import { transcribe } from "../src/index.js";
 import { trimPieceToSpeech } from "../src/local.js";
-import { audioInputFor, piecesWithoutSpeech, type AudioInput } from "../src/providers/common.js";
+import { audioInputFor, pieceGap, piecesWithoutSpeech, type AudioInput } from "../src/providers/common.js";
 import { planChunks } from "../src/chunking.js";
 import { transcribeOpenAICompatible } from "../src/providers/openai.js";
 import { ffmpeg, hasFfmpeg, fakeServer, formData, json, tempDir, wavSeconds, type FakeServer } from "./helpers.js";
@@ -165,5 +165,26 @@ describe("pieces of background noise", () => {
     expect([...(await piecesWithoutSpeech(input(false), plan, "invents"))]).toEqual([1]);
     expect([...(await piecesWithoutSpeech(input(false), plan, "strict"))]).toEqual([]);
     expect([...(await piecesWithoutSpeech(input(true), plan, "invents"))]).toEqual([]);
+  });
+
+  it("checks speech inside a piece's owned core rather than counting overlap speech", async () => {
+    const plan = planChunks([{ startSec: 129, endSec: 270 }], 360, { targetSec: 130, maxSec: 180, overlapSec: 2.5, minSec: 15 });
+    const base = { wavPath: "", info: { sampleRate: 16000, channels: 1, bitsPerSample: 16, dataOffset: 44, dataBytes: 0, durationSec: 360 } };
+    const input: AudioInput = {
+      ...base,
+      silences: async () => [{ startSec: 129, endSec: 270 }],
+      noSpeech: async () => [{ startSec: 129, endSec: 270 }],
+    };
+    expect([...(await piecesWithoutSpeech(input, plan, "strict"))]).toEqual([1]);
+    expect([...(await piecesWithoutSpeech(input, plan, "invents"))]).toEqual([1]);
+  });
+
+  it("never lets pieceGap produce endMs < startMs", () => {
+    const trimmed = trimPieceToSpeech(
+      { index: 1, extractStartSec: 127.5, extractDurSec: 74.5, keepStartSec: 130, keepEndSec: 199.5, hardCut: true },
+      [{ startSec: 129, endSec: 270 }],
+    );
+    const gap = pieceGap(trimmed, "failed");
+    expect(gap.endMs).toBeGreaterThanOrEqual(gap.startMs);
   });
 });
